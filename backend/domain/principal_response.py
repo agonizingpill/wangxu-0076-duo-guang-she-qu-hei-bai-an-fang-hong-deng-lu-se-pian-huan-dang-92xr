@@ -1,40 +1,58 @@
-"""Estimate black-and-white paper fog with principal component regression."""
+"""Estimate black-and-white paper fog with principal component regression.
+
+The model lineage is unchanged: standardized integrated doses -> two principal
+components -> ridge regression on measured fog.  The release decision now uses
+the conservative cross-validated upper bound implemented in
+:mod:`domain.fog_gate` so that low-green boundary orders are held instead of
+producing a predicted-ready result that the witness strip then contradicts.
+"""
 from hashlib import sha256
 import json
 
 import numpy as np
-from sklearn.decomposition import PCA
-from sklearn.linear_model import Ridge
-from sklearn.preprocessing import StandardScaler
 
 from core.errors import DomainError
+from domain.fog_gate import FOG_LIMIT, RULE_VERSION, FogCalibration
 
 
 def fingerprint(rows):
-    return sha256(json.dumps(rows,sort_keys=True,default=str).encode()).hexdigest()
+    return sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def doses(row):
-    return [float(row[name]*row["minutes"]) for name in ("blue","green","red")]
+    return [float(row[name] * row["minutes"]) for name in ("blue", "green", "red")]
 
 
-def assess(history,reported):
+def assess(history, reported):
     if len(history) < 24:
-        raise DomainError(409,"Photometric calibration requires 24 prior checks in the same paper class")
-    x=np.asarray([doses(row) for row in history])
-    point=np.asarray(doses(reported))
-    if np.any(point<x.min(axis=0)) or np.any(point>x.max(axis=0)):
-        raise DomainError(409,"Integrated lamp readings exceed this paper class's calibration range")
-    scale=StandardScaler().fit(x)
-    standardized=scale.transform(x)
-    if np.linalg.matrix_rank(standardized)<2:
-        raise DomainError(409,"Calibration must vary in at least two independent light directions")
-    reduction=PCA(n_components=2,svd_solver="full").fit(standardized)
-    learned=reduction.transform(standardized)
-    target=np.asarray([row["measured_fog"] for row in history],dtype=float)
-    fit=Ridge(alpha=.25).fit(learned,target)
-    expected=max(0.0,float(fit.predict(reduction.transform(scale.transform([point])))[0]))
-    rmse=float(np.sqrt(np.mean((fit.predict(learned)-target)**2)))
-    return {"method":"principal_component_regression","sample_count":len(history),"training_sha256":fingerprint(history),
-            "explained_variance_ratio":reduction.explained_variance_ratio_.round(7).tolist(),"training_rmse":round(rmse,7),
-            "predicted_fog":round(expected,6),"finding":"ready" if expected+rmse<=.05 else "hold"}
+        raise DomainError(409, "Photometric calibration requires 24 prior checks in the same paper class")
+    try:
+        calibration = FogCalibration(reported.get("paper_class", "unknown"), history)
+    except ValueError as exc:
+        raise DomainError(409, str(exc)) from exc
+
+    point = {name: reported[name] for name in ("blue", "green", "red", "minutes")}
+    point_dose = np.asarray(doses(point), dtype=float)
+    if np.any(point_dose < calibration.x_min) or np.any(point_dose > calibration.x_max):
+        raise DomainError(409, "Integrated lamp readings exceed this paper class's calibration range")
+
+    score = calibration.score_one(point)
+    return {
+        "method": "principal_component_regression",
+        "rule_version": RULE_VERSION,
+        "release_limit": FOG_LIMIT,
+        "sample_count": len(history),
+        "training_sha256": fingerprint(history),
+        "explained_variance_ratio": calibration.explained_variance_ratio,
+        "training_rmse": calibration.training_rmse,
+        "cv_rmse": score.cv_rmse,
+        "residual_q95": score.residual_q95,
+        "predicted_fog": score.predicted_fog,
+        "upper_fog": score.upper_fog,
+        "safety_margin": score.safety_margin,
+        "leverage": score.leverage,
+        "green_deficit": score.green_deficit,
+        "green_allowance": score.green_allowance,
+        "finding": score.finding,
+        "decision_reason": score.reason,
+    }

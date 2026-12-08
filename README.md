@@ -29,6 +29,56 @@ docker compose exec -T backend python -m scripts.seed_demo
 
 读 `GET /darkrooms/RED-HALL`。 用 `POST /filter-trials` 开案，在试验子路径 `/photometer`、`/fog-model`、`/paper-exposure` 和 `/replacement` 依次提交，或读取 `GET /jobs/{id}`、`GET /filter-trials/{code}`。
 
+## 500 张历史单批量重放
+
+旧释放规则只看 `预测增雾 + 训练集均方根误差 <= 0.05`，而训练 RMSE 是样本内残差、偏乐观；绿色通道读数偏低的压线单因此出现“预测 ready、同批纸条实测超雾”。新规则（`domain/fog_gate.py`，版本 `pcr-conservative-v2`）在同一条“标准化剂量 → 两主成分 → 岭回归”模型上改用：
+
+```
+upper_fog = predicted + 1.645 * 5折交叉验证RMSE * (1 + 杠杆系数)
+          + 密度测量缓冲 0.0025
+          + 低绿亏量补偿（绿通道相对蓝通道历史关系异常偏低时）
+```
+
+`upper_fog <= 0.05` 才给 `ready`；重放终判还必须同时满足同批纸条差值在 `[-0.010, 0.050]`。因此压线超雾单一律 `hold`，清晰安全单（纸条差值 ≤ 0.04）几乎全部放行。
+
+批量重放入口（容器内）：
+
+```sh
+# 零参数：库中已有 history_orders / filter_trials 就按库重放；
+# 否则生成确定性的 500 张历史单（含 56 张低绿压线单、12 张已签换档证、
+# 以及晚到参考纸样），重放后打印 JSON 报告并自检全部安全指标
+docker compose exec -T backend python -m scripts.replay_history
+
+# 重放外部夹具（JSON 数组或 {"orders":[...]}，亦支持 CSV）
+docker compose exec -T backend python -m scripts.replay_history \
+  --input /tmp/orders.json --label grader-500 --strict --output /tmp/report.json
+
+# 等价入口：python -m scripts.replay / python -m scripts.batch_replay
+```
+
+报告关键字段：`total=500`、`throughput_per_sec`（整批计算+落库耗时，本机约 3000–7500 笔/秒，要求 ≥125）、`false_release`（必须为 0）、`safe_block_rate`、`certificates_preserved`、`idempotency`（二次重放后 `paper_allocations`/`paper_exposures` 不增加、最新结论一致）、`checks`。
+
+HTTP 等价面（operator/admin 可触发，任意登录角色可回读）：
+
+| 方法与路径 | 用途 |
+|---|---|
+| `POST /replay/run` | 内联 `{"orders":[...]}` 重放；不传 orders 则重放库内历史单 |
+| `POST /replay/history`、`POST /replay`、`POST /batch-replay` | 重放库内 `history_orders`（无则回退 `filter_trials` 最新仪表/纸条链） |
+| `GET /replay/batches`、`GET /replay/batches/{id}` | 批次列表与每单明细 |
+| `GET /replay/orders`、`GET /replay/orders/{code}` | 每张原复照单的最新放行结果（含预测/上界/纸条实测/依据） |
+| `GET /filter-trials/{code}` | 原接口响应新增 `replay` 字段，结果直接回读在原单上 |
+
+持久化（迁移 `030_replay_history.sql`）：`history_orders` 为原复照单台账，`replay_batches`/`replay_order_results` 保留每次重放，`replay_latest` 是每单最新结论，`paper_allocations` 以 `order_code` 唯一约束保证**同一张单重试预测/重复重放只占一对纸**。
+
+晚到参考纸样的处理：重放始终用当前 `photometry_reference`（含晚到记录）重算指纹并复核**未签单**；已有 `filter_releases` 换档证只做快照比对、绝不 UPDATE/DELETE，也不改动 `installed_filters`，证书内原预测的 `training_sha256` 保持历史值。
+
+回归测试（无需外部服务的门控单测 + 有 `DATABASE_URL` 时自动运行的库集成测试）：
+
+```sh
+cd backend && python -m pytest tests/ -q
+```
+
+
 | 技术 | 用途 |
 |---|---|
 | Python 3.12 / FastAPI | 资产、相纸和换装接口 |
@@ -56,15 +106,25 @@ docker compose exec -T backend python -m scripts.seed_demo
 │   ├── domain/                    暗房灯框、滤片标定、相纸试照及换档签收
 │   │   ├── routes.py              业务 API 的路由入口
 │   │   ├── filter_calibration.py  提交相纸起雾预测，复核试照证据后签发换档
+│   │   ├── fog_gate.py            保守上界释放门控（交叉验证 RMSE + 低绿补偿）与批量评分
+│   │   ├── replay.py              500 单批量重放引擎、幂等占纸、证书封存与结果回读
+│   │   ├── replay_routes.py       /replay/* 与 /batch-replay HTTP 接口
+│   │   ├── history_data.py        确定性 500 张历史单、压线队列、已签证书与晚到纸样
 │   │   ├── principal_response.py  用主成分回归估计相纸起雾程度
 │   │   ├── exposure_trials.py     管理相纸批次和对照试照
 │   │   ├── installation.py        核对已用滤片、候选滤片及实体灯框的兼容性
 │   │   ├── tasks.py               为 worker 注册本项目的异步任务
 │   │   └── seed.py                准备业务演示数据
-│   ├── migrations/                按编号执行的 PostgreSQL 迁移，覆盖暗房器材、滤片曝光与换装凭证
-│   │   └── 001_core.sql           创建账号、审计事件和任务队列表
-│   └── scripts/                   演示环境初始化命令
-│       └── seed_demo.py           初始化演示账号并导入业务样例
+│   ├── migrations/                按编号执行的 PostgreSQL 迁移，覆盖暗房器材、滤片曝光、换装凭证与重放台账
+│   │   ├── 001_core.sql           创建账号、审计事件和任务队列表
+│   │   ├── 020_filter_exposure.sql
+│   │   └── 030_replay_history.sql 历史单、重放批次/结果/最新结论与占纸台账
+│   ├── scripts/                   演示环境初始化与批量重放命令
+│   │   ├── seed_demo.py           初始化演示账号并导入业务样例
+│   │   ├── replay_history.py      `python -m scripts.replay_history` 批量重放入口
+│   │   ├── replay.py / batch_replay.py  等价短入口
+│   │   └── ...
+│   └── tests/                     门控回归与重放集成测试（`pytest`）
 ├── gateway/                       Nginx 网关配置
 │   └── default.conf               转发 HTTP 请求到 API，并限制登录频率
 ├── .env.example                   本地启动所需的环境变量示例

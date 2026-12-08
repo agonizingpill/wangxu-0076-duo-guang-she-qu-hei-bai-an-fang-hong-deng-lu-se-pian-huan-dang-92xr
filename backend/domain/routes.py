@@ -34,8 +34,13 @@ def trial(body: TrialInput,actor=Depends(allow("operator","admin"))):
 def record(code: str,_actor=Depends(allow())):
     with transaction() as c:
         c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        replay_result = c.execute(
+            "SELECT * FROM replay_latest WHERE order_code=%s", (code,)
+        ).fetchone()
+        replay_payload = dict(replay_result) if replay_result else None
         return {"trial":exposure_trials.read(c,code),"photometer":photometric_evidence.latest_meter(c,code),
-                "paper_exposure":photometric_evidence.latest_exposure(c,code),"release":filter_calibration.release(c,code)}
+                "paper_exposure":photometric_evidence.latest_exposure(c,code),"release":filter_calibration.release(c,code),
+                "replay": replay_payload, "replay_result": replay_payload}
 
 
 @router.post("/filter-trials/{code}/photometer",status_code=201)
